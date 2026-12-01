@@ -9,3 +9,7 @@ __pycache__/
 htmlcov/
 .env
 .DS_Store
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
