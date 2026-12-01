@@ -1,11 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import event
 
-from app.main import create_app
+from app.main import create_app, get_now
 
 
 def buy(client, client_id, plan_id=1):
@@ -150,9 +151,54 @@ def test_client_validation(client, body):
     assert isinstance(response.json()["detail"], list)
 
 
-@pytest.mark.parametrize("plan_id", [0, -1, "1", True, None])
+@pytest.mark.parametrize("plan_id", [0, -1, "1", True, None, 2**63, 10**100])
 def test_plan_id_validation(client, client_id, plan_id):
     assert buy(client, client_id, plan_id).status_code == 422
+
+
+@pytest.mark.parametrize("client_id", [0, -1, 2**63, 10**100])
+@pytest.mark.parametrize(
+    "method,suffix,body",
+    [
+        ("GET", "", None),
+        ("GET", "/visits", None),
+        ("POST", "/visits", None),
+        ("POST", "/memberships", {"plan_id": 1}),
+    ],
+)
+def test_client_id_validation(client, client_id, method, suffix, body):
+    response = client.request(method, f"/clients/{client_id}{suffix}", json=body)
+    assert response.status_code == 422
+    assert isinstance(response.json()["detail"], list)
+
+
+def test_largest_valid_ids_are_missing_not_invalid(client, client_id):
+    assert client.get(f"/clients/{2**63 - 1}").status_code == 404
+    assert buy(client, client_id, 2**63 - 1).status_code == 404
+
+
+@pytest.mark.parametrize("whitespace", ["\t", "\n", "\r", "\u00a0", "\u2003"])
+@pytest.mark.parametrize("position", ["before", "inside", "after"])
+def test_phone_rejects_non_ascii_whitespace(client, whitespace, position):
+    phone = {
+        "before": whitespace + "89991234567",
+        "inside": "8999" + whitespace + "1234567",
+        "after": "89991234567" + whitespace,
+    }[position]
+    registration = client.post("/clients", json={"name": "Иван", "phone": phone})
+    search = client.get("/clients", params={"phone": phone})
+    assert registration.status_code == search.status_code == 422
+
+
+def test_phone_allows_ascii_spaces_at_edges(client):
+    created = client.post(
+        "/clients", json={"name": "Иван", "phone": "  +7 (999) 123-45-67  "}
+    )
+    assert created.status_code == 201
+    assert created.json()["phone"] == "+79991234567"
+    assert client.get("/clients", params={"phone": "  89991234567  "}).json() == [
+        created.json()
+    ]
 
 
 def test_phone_search_and_name_trimming(client):
@@ -213,3 +259,66 @@ def test_concurrent_registration(client):
         return client.post("/clients", json={"name": "Иван", "phone": "89991234567"})
 
     assert concurrent_requests(operation) == [201, 409]
+
+
+def test_failed_visit_rolls_back_lesson_and_history(client, client_id):
+    assert buy(client, client_id, 2).status_code == 201
+    engine = client.app.state.engine
+
+    def fail_after_visit_insert(connection, cursor, statement, parameters, context, many):
+        if statement.startswith("INSERT INTO visits"):
+            raise RuntimeError("Simulated visit storage failure")
+
+    event.listen(engine, "after_cursor_execute", fail_after_visit_insert)
+    try:
+        with pytest.raises(RuntimeError, match="Simulated visit storage failure"):
+            visit(client, client_id)
+    finally:
+        event.remove(engine, "after_cursor_execute", fail_after_visit_insert)
+
+    membership = client.get(f"/clients/{client_id}").json()["active_membership"]
+    assert membership["remaining_lessons"] == 8
+    assert client.get(f"/clients/{client_id}/visits").json() == []
+    assert visit(client, client_id).json()["remaining_lessons"] == 7
+    assert len(client.get(f"/clients/{client_id}/visits").json()) == 1
+
+
+@pytest.mark.parametrize("operation", ["visit", "purchase"])
+def test_expiration_is_checked_after_writer_lock(client, client_id, clock, operation):
+    assert buy(client, client_id).status_code == 201
+    clock[0] += timedelta(days=7, microseconds=-1)
+    attempting_lock = Event()
+    time_read = Event()
+    engine = client.app.state.engine
+
+    def now():
+        time_read.set()
+        return clock[0]
+
+    def before_statement(connection, cursor, statement, parameters, context, many):
+        if statement == "BEGIN IMMEDIATE":
+            attempting_lock.set()
+
+    client.app.dependency_overrides[get_now] = now
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            with engine.connect() as blocker:
+                blocker.info["write_transaction"] = True
+                try:
+                    with blocker.begin():
+                        event.listen(engine, "before_cursor_execute", before_statement)
+                        request = visit if operation == "visit" else buy
+                        future = pool.submit(request, client, client_id)
+                        assert attempting_lock.wait(timeout=5)
+                        assert not time_read.is_set()
+                        clock[0] += timedelta(microseconds=1)
+                finally:
+                    blocker.info.pop("write_transaction", None)
+            response = future.result(timeout=5)
+        finally:
+            event.remove(engine, "before_cursor_execute", before_statement)
+
+    assert response.status_code == (400 if operation == "visit" else 201)
+    assert client.get(f"/clients/{client_id}/visits").json() == []
+    if operation == "purchase":
+        assert response.json()["purchased_at"] == "2026-12-08T15:00:00Z"

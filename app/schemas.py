@@ -3,9 +3,11 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+MAX_SQLITE_ID = 2**63 - 1
+
 
 def normalize_phone(value: str) -> str:
-    value = value.strip()
+    value = value.strip(" ")
     if not re.fullmatch(r"\+?[0-9 ()-]+", value):
         raise ValueError("Некорректный формат телефона")
     compact = re.sub(r"[ ()-]", "", value)
@@ -43,7 +45,7 @@ class PlanResponse(ORMResponse):
 
 
 class MembershipCreate(BaseModel):
-    plan_id: int = Field(gt=0, strict=True)
+    plan_id: int = Field(gt=0, le=MAX_SQLITE_ID, strict=True)
 
 
 class MembershipResponse(ORMResponse):

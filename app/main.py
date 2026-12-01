@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.database import initialize_database, make_engine
 from app.models import Client, Membership, Plan, Visit
 from app.schemas import (
+    MAX_SQLITE_ID,
     ClientCreate,
     ClientDetail,
     ClientResponse,
@@ -51,7 +52,7 @@ def get_write_session(request: Request):
 ReadSession = Annotated[Session, Depends(get_session)]
 WriteSession = Annotated[Session, Depends(get_write_session)]
 Now = Annotated[datetime, Depends(get_now)]
-ClientID = Annotated[int, Path(gt=0)]
+ClientID = Annotated[int, Path(gt=0, le=MAX_SQLITE_ID)]
 
 
 def require_client(session: Session, client_id: int) -> Client:

@@ -1,6 +1,5 @@
 from sqlalchemy import create_engine, event
 from sqlalchemy.dialects.sqlite import insert
-from sqlalchemy.orm import Session
 
 from app.models import Base, Plan
 
@@ -35,7 +34,12 @@ def make_engine(database_url: str):
 
 
 def initialize_database(engine):
-    Base.metadata.create_all(engine)
-    with Session(engine) as session:
-        session.execute(insert(Plan).values(PLANS).on_conflict_do_nothing())
-        session.commit()
+    # Serialize schema checks, DDL and seeding across application processes.
+    with engine.connect() as connection:
+        connection.info["write_transaction"] = True
+        try:
+            with connection.begin():
+                Base.metadata.create_all(connection)
+                connection.execute(insert(Plan).values(PLANS).on_conflict_do_nothing())
+        finally:
+            connection.info.pop("write_transaction", None)
